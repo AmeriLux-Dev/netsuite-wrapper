@@ -7,6 +7,7 @@ const {
     resolveExporterSettings,
     resolveOverrideModules,
 } = require('../lib/build-support');
+const { isClientScriptSource } = require('../lib/client-script');
 const { transformNetSuiteWrapperSource } = require('../lib/instrumentation-core');
 const { listOverrideSpecifiers } = require('../lib/override-modules');
 
@@ -121,6 +122,93 @@ function rewriteRequireCalls(sourceText, resolveSpecifier) {
     return sourceText.replace(/require\((['"])(N\/[^'"]+)\1\)/g, (match, quote, specifier) => {
         return `require(${quote}${resolveSpecifier(specifier)}${quote})`;
     });
+}
+
+// The relative module ids an AMD module loads: its define() dependencies and its require('./...') calls.
+function listLocalAmdDependencies(moduleSource) {
+    const specifiers = new Set();
+    const defineMatch = moduleSource.match(/define\(\s*\[(.*?)\]/s);
+    if (defineMatch) {
+        for (const match of defineMatch[1].matchAll(/['"](\.[^'"]+)['"]/g)) {
+            specifiers.add(match[1]);
+        }
+    }
+
+    for (const match of moduleSource.matchAll(/require\(\s*['"](\.[^'"]+)['"]\s*\)/g)) {
+        specifiers.add(match[1]);
+    }
+
+    return specifiers;
+}
+
+// Every output file the given scripts load, the scripts included, following relative AMD ids to files that exist.
+function collectLoadedOutputFiles(scriptFiles, readOutputFile) {
+    const loadedFiles = new Set();
+    const queue = scriptFiles.map((scriptFile) => path.resolve(scriptFile));
+    while (queue.length > 0) {
+        const currentFile = queue.shift();
+        if (loadedFiles.has(currentFile) || !fs.existsSync(currentFile)) {
+            continue;
+        }
+
+        loadedFiles.add(currentFile);
+        for (const specifier of listLocalAmdDependencies(readOutputFile(currentFile))) {
+            queue.push(path.resolve(path.dirname(currentFile), `${specifier}.js`));
+        }
+    }
+
+    return loadedFiles;
+}
+
+function hasNetSuiteScriptTypeHeader(source) {
+    const leadingCommentMatch = source.match(/^\s*((?:\/\*[\s\S]*?\*\/\s*|\/\/[^\r\n]*\r?\n\s*)+)/);
+    return Boolean(leadingCommentMatch && /@NScriptType\s+\S/.test(leadingCommentMatch[1]));
+}
+
+// Client scripts run in the browser, where the wrapper must not (lib/client-script.js says why). Drops every client
+// script in the output, and every module one loads, from the files the rewrite touches, so they stay as tsc wrote
+// them. A module server scripts load too is one file for both, so it is left alone as well, and the build says so.
+function excludeClientScriptOutput(candidateFiles, outDir, normalizedWrapperOutputDir) {
+    const outputSources = new Map();
+    const readOutputFile = (filePath) => {
+        if (!outputSources.has(filePath)) {
+            outputSources.set(filePath, fs.readFileSync(filePath, 'utf8'));
+        }
+
+        return outputSources.get(filePath);
+    };
+    const outputScriptFiles = getAllFiles(outDir, {
+        shouldSkipDir(dirPath) {
+            return normalizeSlashes(dirPath) === normalizedWrapperOutputDir;
+        },
+    }).filter((filePath) => filePath.endsWith('.js')).map((filePath) => path.resolve(filePath));
+    const clientScriptFiles = new Set(outputScriptFiles.filter((filePath) => isClientScriptSource(readOutputFile(filePath))));
+    if (clientScriptFiles.size === 0) {
+        return candidateFiles;
+    }
+
+    const clientLoadedFiles = collectLoadedOutputFiles(Array.from(clientScriptFiles), readOutputFile);
+    const serverScriptFiles = outputScriptFiles.filter((filePath) => !clientScriptFiles.has(filePath) && hasNetSuiteScriptTypeHeader(readOutputFile(filePath)));
+    const serverLoadedFiles = collectLoadedOutputFiles(serverScriptFiles, readOutputFile);
+    const sharedModuleFiles = candidateFiles
+        .map((filePath) => path.resolve(filePath))
+        .filter((filePath) => clientLoadedFiles.has(filePath) && serverLoadedFiles.has(filePath));
+    if (sharedModuleFiles.length > 0) {
+        const sharedModuleNames = sharedModuleFiles.map((filePath) => normalizeSlashes(path.relative(outDir, filePath))).join(', ');
+        console.warn(`netsuite-wrapper: a client script loads these modules, so they stay uninstrumented for the server scripts that load them too: ${sharedModuleNames}`);
+    }
+
+    return candidateFiles.filter((filePath) => !clientLoadedFiles.has(path.resolve(filePath)));
+}
+
+// Every N/* module a source loads through a synchronous require('N/...'), in the order each first appears.
+function listRequiredNetSuiteModules(sourceText) {
+    const specifiers = new Set();
+    for (const match of sourceText.matchAll(/require\(\s*['"](N\/[^'"]+)['"]\s*\)/g)) {
+        specifiers.add(match[1]);
+    }
+
+    return Array.from(specifiers);
 }
 
 // Adds side-effect bootstrap modules to a define() dependency array. AMD binds the dependency array
@@ -362,30 +450,41 @@ function rewriteNetSuiteWrapperTscOutput(options = {}) {
     // Every wrapper module is prepared below, but application code is only pointed at the swapped ones.
     const swappedSpecifiers = new Set(resolveOverrideModules(resolvedOptions).map((moduleName) => `N/${moduleName}`));
 
-    // Each wrapper pulls in its underlying NetSuite module via a synchronous require('N/...'), which
-    // only resolves if that module is already loaded. Now that consuming scripts redirect N/<module>
-    // to the wrapper, nothing else preloads the real module. Two things are needed for the wrapper to
-    // behave as a drop-in replacement: (1) declare N/<module> (and the lazy-module helper) as AMD
-    // dependencies so they are loaded, and (2) forward every member of the real module the wrapper does
-    // not instrument, so unwrapped methods (e.g. query.runSuiteQLPaged) are not silently undefined.
-    for (const [specifier, filePath] of wrapperModules) {
-        const wrapperModuleSource = fs.readFileSync(filePath, 'utf8');
-        const escapedSpecifier = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (!new RegExp(`require\\(\\s*['"]${escapedSpecifier}['"]\\s*\\)`).test(wrapperModuleSource)) {
+    // The runtime reaches NetSuite modules through synchronous require('N/...') calls, which only resolve
+    // once that module is loaded in the script. Nothing else guarantees it: consuming scripts load a
+    // wrapper in place of N/<module>, and the tracker's own files (performance-tracker, function-context,
+    // the exporters, fail-open) use N/runtime, N/record, N/cache, N/format, N/search, N/log and N/https,
+    // which the script may never import itself. Left undeclared, each call throws "Module name ... has
+    // not been loaded yet for context" in any script that happens not to load that module. So:
+    // (1) every runtime file declares each N/* module it requires as an AMD dependency, and
+    // (2) each swapped wrapper also loads the lazy-module helper and forwards every member of its real
+    // module it does not instrument, so unwrapped methods (e.g. query.runSuiteQLPaged) are not silently
+    // undefined.
+    const wrapperSpecifiersByFile = new Map(Array.from(wrapperModules, ([specifier, filePath]) => [filePath, specifier]));
+    for (const runtimeFile of getAllFiles(wrapperOutputDir).filter((filePath) => filePath.endsWith('.js'))) {
+        const runtimeFileSource = fs.readFileSync(runtimeFile, 'utf8');
+        const requiredSpecifiers = listRequiredNetSuiteModules(runtimeFileSource);
+        if (requiredSpecifiers.length === 0) {
             continue;
         }
 
-        let updatedWrapperModuleSource = prependAmdDependencies(wrapperModuleSource, [specifier, './lazy-module']);
-        if (!updatedWrapperModuleSource.includes('forwardModuleExports')) {
-            const forwardCall = `\n    require('./lazy-module').forwardModuleExports(exports, function () { return require('${specifier}'); });\n`;
-            const factoryCloseIndex = updatedWrapperModuleSource.lastIndexOf('});');
+        const wrappedSpecifier = wrapperSpecifiersByFile.get(runtimeFile);
+        const forwardsWrappedModule = Boolean(wrappedSpecifier) && requiredSpecifiers.includes(wrappedSpecifier);
+        const declaredDependencies = forwardsWrappedModule
+            ? [wrappedSpecifier, ...requiredSpecifiers.filter((specifier) => specifier !== wrappedSpecifier), './lazy-module']
+            : requiredSpecifiers;
+
+        let updatedRuntimeFileSource = prependAmdDependencies(runtimeFileSource, declaredDependencies);
+        if (forwardsWrappedModule && !updatedRuntimeFileSource.includes('forwardModuleExports')) {
+            const forwardCall = `\n    require('./lazy-module').forwardModuleExports(exports, function () { return require('${wrappedSpecifier}'); });\n`;
+            const factoryCloseIndex = updatedRuntimeFileSource.lastIndexOf('});');
             if (factoryCloseIndex !== -1) {
-                updatedWrapperModuleSource = `${updatedWrapperModuleSource.slice(0, factoryCloseIndex)}${forwardCall}${updatedWrapperModuleSource.slice(factoryCloseIndex)}`;
+                updatedRuntimeFileSource = `${updatedRuntimeFileSource.slice(0, factoryCloseIndex)}${forwardCall}${updatedRuntimeFileSource.slice(factoryCloseIndex)}`;
             }
         }
 
-        if (updatedWrapperModuleSource !== wrapperModuleSource) {
-            fs.writeFileSync(filePath, updatedWrapperModuleSource, 'utf8');
+        if (updatedRuntimeFileSource !== runtimeFileSource) {
+            fs.writeFileSync(runtimeFile, updatedRuntimeFileSource, 'utf8');
         }
     }
 
@@ -409,8 +508,12 @@ function rewriteNetSuiteWrapperTscOutput(options = {}) {
         const emittedOutputFiles = [];
 
         // A root is a script whose header names a scope key, or, when the config supplies a default
-        // scope key, any script the header marks with @NScriptType.
+        // scope key, any script the header marks with @NScriptType. A client script is never one.
         const hasScopeKeyMarker = (sourceCode) => {
+            if (isClientScriptSource(sourceCode)) {
+                return false;
+            }
+
             const leadingCommentMatch = sourceCode.match(/^\s*((?:\/\*[\s\S]*?\*\/\s*|\/\/[^\r\n]*\r?\n\s*)+)/);
             const leadingComment = leadingCommentMatch ? leadingCommentMatch[1] : '';
             return /@pftr:scopeKey\s+\S/.test(leadingComment)
@@ -440,22 +543,6 @@ function rewriteNetSuiteWrapperTscOutput(options = {}) {
             filteredOutputFiles = emittedOutputFiles;
         } else {
             const emittedOutputSet = new Set(emittedOutputFiles.map((filePath) => path.resolve(filePath)));
-            const collectLocalDependencies = (moduleSource) => {
-                const specifiers = new Set();
-                const defineMatch = moduleSource.match(/define\(\s*\[(.*?)\]/s);
-                if (defineMatch) {
-                    for (const match of defineMatch[1].matchAll(/['"](\.[^'"]+)['"]/g)) {
-                        specifiers.add(match[1]);
-                    }
-                }
-
-                for (const match of moduleSource.matchAll(/require\(\s*['"](\.[^'"]+)['"]\s*\)/g)) {
-                    specifiers.add(match[1]);
-                }
-
-                return specifiers;
-            };
-
             const visited = new Set();
             const queue = [];
             for (const resolvedRootFile of rootOutputFileSet) {
@@ -475,7 +562,7 @@ function rewriteNetSuiteWrapperTscOutput(options = {}) {
                 }
 
                 const currentDir = path.dirname(currentFile);
-                for (const specifier of collectLocalDependencies(moduleSource)) {
+                for (const specifier of listLocalAmdDependencies(moduleSource)) {
                     const dependencyFile = path.resolve(currentDir, `${specifier}.js`);
                     if (visited.has(dependencyFile) || !emittedOutputSet.has(dependencyFile)) {
                         continue;
@@ -495,6 +582,8 @@ function rewriteNetSuiteWrapperTscOutput(options = {}) {
             },
         }).filter((filePath) => filePath.endsWith('.js'));
     }
+
+    filteredOutputFiles = excludeClientScriptOutput(filteredOutputFiles, outDir, normalizedWrapperOutputDir);
 
     for (const outputFile of filteredOutputFiles) {
         const sourceText = fs.readFileSync(outputFile, 'utf8');
