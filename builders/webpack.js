@@ -11,6 +11,7 @@ const {
     resolveExporterSettings,
     resolveOverrideModules,
 } = require('../lib/build-support');
+const { createClientScriptFileCheck } = require('../lib/client-script');
 
 const DEFAULT_INSTRUMENTATION_SOURCE = 'webpack-babel-auto';
 const FUNCTION_CONTEXT_MODULE_PATH = path.join(__dirname, '..', 'dist', 'function-context.js');
@@ -82,7 +83,9 @@ function createNetSuiteWrapperInstrumentationRule(options = {}, config = {}) {
     };
 }
 
-function createNetSuiteWrapperWebpackEntries(entries, options = {}) {
+// The context is where relative entry requests resolve from (webpack's own default is the working directory). It
+// is how a client script entry is recognized, so it can be left without the bootstrap.
+function createNetSuiteWrapperWebpackEntries(entries, options = {}, entryContext = process.cwd()) {
     const resolvedOptions = loadNetSuiteWrapperConfig(options);
     const bootstrapModules = [];
 
@@ -109,7 +112,7 @@ function createNetSuiteWrapperWebpackEntries(entries, options = {}) {
         return entries;
     }
 
-    return normalizeWebpackEntry(entries, bootstrapModules);
+    return normalizeWebpackEntry(entries, bootstrapModules, entryContext);
 }
 
 function isWebpackEntryDescriptor(entryValue) {
@@ -120,7 +123,28 @@ function isWebpackEntryDescriptor(entryValue) {
     return Object.prototype.hasOwnProperty.call(entryValue, 'import');
 }
 
-function rewriteWebpackEntryValue(entryValue, bootstrapModules) {
+// True when one of an entry's modules is a client script file, which gets no bootstrap (lib/client-script.js says
+// why). Only path requests are read; a bare package request is never a client script.
+function namesClientScriptEntry(entryValue, entryContext, isClientScriptFile) {
+    let entryRequests = [];
+    if (typeof entryValue === 'string') {
+        entryRequests = [entryValue];
+    } else if (Array.isArray(entryValue)) {
+        entryRequests = entryValue;
+    } else if (isWebpackEntryDescriptor(entryValue)) {
+        entryRequests = [].concat(entryValue.import || []);
+    }
+
+    return entryRequests.some((entryRequest) => typeof entryRequest === 'string'
+        && (path.isAbsolute(entryRequest) || entryRequest.startsWith('.'))
+        && isClientScriptFile(path.resolve(entryContext, entryRequest)));
+}
+
+function rewriteWebpackEntryValue(entryValue, bootstrapModules, entryContext, isClientScriptFile) {
+    if (namesClientScriptEntry(entryValue, entryContext, isClientScriptFile)) {
+        return entryValue;
+    }
+
     if (typeof entryValue === 'string' || Array.isArray(entryValue)) {
         return prependUniqueModules(entryValue, bootstrapModules);
     }
@@ -138,16 +162,17 @@ function rewriteWebpackEntryValue(entryValue, bootstrapModules) {
 
     return Object.fromEntries(Object.entries(entryValue).map(([entryName, nestedEntryValue]) => [
         entryName,
-        rewriteWebpackEntryValue(nestedEntryValue, bootstrapModules),
+        rewriteWebpackEntryValue(nestedEntryValue, bootstrapModules, entryContext, isClientScriptFile),
     ]));
 }
 
-function normalizeWebpackEntry(entries, bootstrapModules) {
+function normalizeWebpackEntry(entries, bootstrapModules, entryContext) {
+    const isClientScriptFile = createClientScriptFileCheck();
     if (typeof entries === 'function') {
-        return async (...args) => rewriteWebpackEntryValue(await entries(...args), bootstrapModules);
+        return async (...args) => rewriteWebpackEntryValue(await entries(...args), bootstrapModules, entryContext, isClientScriptFile);
     }
 
-    return rewriteWebpackEntryValue(entries, bootstrapModules);
+    return rewriteWebpackEntryValue(entries, bootstrapModules, entryContext, isClientScriptFile);
 }
 
 function createNetSuiteWrapperWebpackPlugins(options = {}) {
@@ -156,11 +181,17 @@ function createNetSuiteWrapperWebpackPlugins(options = {}) {
     const packageName = resolvedOptions.packageName || DEFAULT_PACKAGE_NAME;
     const runtimeDir = resolvedOptions.runtimeDir ? path.resolve(resolvedOptions.runtimeDir) : undefined;
     const overrideModules = resolveOverrideModules(resolvedOptions);
+    const isClientScriptFile = createClientScriptFileCheck();
     const plugins = overrideModules.map((moduleName) => {
         const matcher = new RegExp(`^N/${moduleName}$`);
 
         return new webpack.NormalModuleReplacementPlugin(matcher, (resource) => {
             if (isWrapperContext(resource.context, runtimeDir, packageName)) {
+                return;
+            }
+
+            // A client script keeps NetSuite's own module; the externals function marks it external.
+            if (isClientScriptFile(resource.contextInfo && resource.contextInfo.issuer)) {
                 return;
             }
 
@@ -190,10 +221,16 @@ function createNetSuiteWrapperWebpackExternals(options = {}) {
     const runtimeDir = resolvedOptions.runtimeDir ? path.resolve(resolvedOptions.runtimeDir) : undefined;
     const overrideModules = resolveOverrideModules(resolvedOptions);
     const overrideRequests = createOverrideRequestSet(overrideModules);
+    const isClientScriptFile = createClientScriptFileCheck();
 
-    return function netsuiteWrapperExternals({ context, request }, callback) {
+    return function netsuiteWrapperExternals({ context, request, contextInfo }, callback) {
         if (!/^N\//.test(request)) {
             return callback();
+        }
+
+        // A client script loads NetSuite's own module, never the wrapper's (lib/client-script.js says why).
+        if (isClientScriptFile(contextInfo && contextInfo.issuer)) {
+            return callback(null, 'amd ' + request);
         }
 
         if (overrideRequests.has(request) && !isWrapperContext(context, runtimeDir, packageName)) {
@@ -225,7 +262,7 @@ function applyNetSuiteWrapperWebpack(config, options = {}) {
 
     return {
         ...config,
-        entry: createNetSuiteWrapperWebpackEntries(config.entry || {}, options),
+        entry: createNetSuiteWrapperWebpackEntries(config.entry || {}, options, config.context || process.cwd()),
         plugins: [
             ...createNetSuiteWrapperWebpackPlugins(options),
             ...normalizePlugins(config.plugins),

@@ -9,6 +9,7 @@ const {
     resolveExporterSettings,
     resolveOverrideModules,
 } = require('../lib/build-support');
+const { createClientScriptFileCheck, isClientScriptSource } = require('../lib/client-script');
 const {
     transformNetSuiteWrapperSource,
 } = require('../lib/instrumentation-core');
@@ -265,6 +266,7 @@ function createNetSuiteWrapperRollupPlugin(options = {}) {
     const defaultScopeKey = resolveDefaultScopeKey(options);
     const entryIds = new Set();
     const bootstrapImportLines = createBootstrapImportLines(resolvedOptions);
+    const isClientScriptFile = createClientScriptFileCheck();
 
     return {
         name: 'netsuite-wrapper-rollup',
@@ -330,6 +332,14 @@ function createNetSuiteWrapperRollupPlugin(options = {}) {
                 return null;
             }
 
+            // A client script loads NetSuite's own module, never the wrapper's (lib/client-script.js says why).
+            if (isClientScriptFile(importer)) {
+                return {
+                    id: source,
+                    external: true,
+                };
+            }
+
             if (overrideRequests.has(source) && !isWrapperContext(importer || '', runtimeDir, packageName)) {
                 return createWrapperModuleRequest(source.slice(2), {
                     packageName,
@@ -364,7 +374,7 @@ function createNetSuiteWrapperRollupPlugin(options = {}) {
         transform(code, id) {
             const normalizedId = normalizeModuleId(id);
             const resolvedId = path.isAbsolute(normalizedId) ? path.resolve(normalizedId) : normalizedId;
-            const withEntryImports = entryIds.has(resolvedId)
+            const withEntryImports = entryIds.has(resolvedId) && !isClientScriptSource(code)
                 ? prependEntryImports(code, bootstrapImportLines)
                 : code;
 
