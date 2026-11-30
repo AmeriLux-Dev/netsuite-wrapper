@@ -123,6 +123,16 @@ function rewriteRequireCalls(sourceText, resolveSpecifier) {
     });
 }
 
+// Every N/* module a source loads through a synchronous require('N/...'), in the order each first appears.
+function listRequiredNetSuiteModules(sourceText) {
+    const specifiers = new Set();
+    for (const match of sourceText.matchAll(/require\(\s*['"](N\/[^'"]+)['"]\s*\)/g)) {
+        specifiers.add(match[1]);
+    }
+
+    return Array.from(specifiers);
+}
+
 // Adds side-effect bootstrap modules to a define() dependency array. AMD binds the dependency array
 // to the factory parameters by position, so these must be appended AFTER the existing dependencies:
 // prepending them (they have no matching factory parameter) would shift "require"/"exports" and every
@@ -362,30 +372,41 @@ function rewriteNetSuiteWrapperTscOutput(options = {}) {
     // Every wrapper module is prepared below, but application code is only pointed at the swapped ones.
     const swappedSpecifiers = new Set(resolveOverrideModules(resolvedOptions).map((moduleName) => `N/${moduleName}`));
 
-    // Each wrapper pulls in its underlying NetSuite module via a synchronous require('N/...'), which
-    // only resolves if that module is already loaded. Now that consuming scripts redirect N/<module>
-    // to the wrapper, nothing else preloads the real module. Two things are needed for the wrapper to
-    // behave as a drop-in replacement: (1) declare N/<module> (and the lazy-module helper) as AMD
-    // dependencies so they are loaded, and (2) forward every member of the real module the wrapper does
-    // not instrument, so unwrapped methods (e.g. query.runSuiteQLPaged) are not silently undefined.
-    for (const [specifier, filePath] of wrapperModules) {
-        const wrapperModuleSource = fs.readFileSync(filePath, 'utf8');
-        const escapedSpecifier = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (!new RegExp(`require\\(\\s*['"]${escapedSpecifier}['"]\\s*\\)`).test(wrapperModuleSource)) {
+    // The runtime reaches NetSuite modules through synchronous require('N/...') calls, which only resolve
+    // once that module is loaded in the script. Nothing else guarantees it: consuming scripts load a
+    // wrapper in place of N/<module>, and the tracker's own files (performance-tracker, function-context,
+    // the exporters, fail-open) use N/runtime, N/record, N/cache, N/format, N/search, N/log and N/https,
+    // which the script may never import itself. Left undeclared, each call throws "Module name ... has
+    // not been loaded yet for context" in any script that happens not to load that module. So:
+    // (1) every runtime file declares each N/* module it requires as an AMD dependency, and
+    // (2) each swapped wrapper also loads the lazy-module helper and forwards every member of its real
+    // module it does not instrument, so unwrapped methods (e.g. query.runSuiteQLPaged) are not silently
+    // undefined.
+    const wrapperSpecifiersByFile = new Map(Array.from(wrapperModules, ([specifier, filePath]) => [filePath, specifier]));
+    for (const runtimeFile of getAllFiles(wrapperOutputDir).filter((filePath) => filePath.endsWith('.js'))) {
+        const runtimeFileSource = fs.readFileSync(runtimeFile, 'utf8');
+        const requiredSpecifiers = listRequiredNetSuiteModules(runtimeFileSource);
+        if (requiredSpecifiers.length === 0) {
             continue;
         }
 
-        let updatedWrapperModuleSource = prependAmdDependencies(wrapperModuleSource, [specifier, './lazy-module']);
-        if (!updatedWrapperModuleSource.includes('forwardModuleExports')) {
-            const forwardCall = `\n    require('./lazy-module').forwardModuleExports(exports, function () { return require('${specifier}'); });\n`;
-            const factoryCloseIndex = updatedWrapperModuleSource.lastIndexOf('});');
+        const wrappedSpecifier = wrapperSpecifiersByFile.get(runtimeFile);
+        const forwardsWrappedModule = Boolean(wrappedSpecifier) && requiredSpecifiers.includes(wrappedSpecifier);
+        const declaredDependencies = forwardsWrappedModule
+            ? [wrappedSpecifier, ...requiredSpecifiers.filter((specifier) => specifier !== wrappedSpecifier), './lazy-module']
+            : requiredSpecifiers;
+
+        let updatedRuntimeFileSource = prependAmdDependencies(runtimeFileSource, declaredDependencies);
+        if (forwardsWrappedModule && !updatedRuntimeFileSource.includes('forwardModuleExports')) {
+            const forwardCall = `\n    require('./lazy-module').forwardModuleExports(exports, function () { return require('${wrappedSpecifier}'); });\n`;
+            const factoryCloseIndex = updatedRuntimeFileSource.lastIndexOf('});');
             if (factoryCloseIndex !== -1) {
-                updatedWrapperModuleSource = `${updatedWrapperModuleSource.slice(0, factoryCloseIndex)}${forwardCall}${updatedWrapperModuleSource.slice(factoryCloseIndex)}`;
+                updatedRuntimeFileSource = `${updatedRuntimeFileSource.slice(0, factoryCloseIndex)}${forwardCall}${updatedRuntimeFileSource.slice(factoryCloseIndex)}`;
             }
         }
 
-        if (updatedWrapperModuleSource !== wrapperModuleSource) {
-            fs.writeFileSync(filePath, updatedWrapperModuleSource, 'utf8');
+        if (updatedRuntimeFileSource !== runtimeFileSource) {
+            fs.writeFileSync(runtimeFile, updatedRuntimeFileSource, 'utf8');
         }
     }
 

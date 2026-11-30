@@ -13,6 +13,11 @@ The consumer project also needs TypeScript.
 ## What the helper does
 
 - copies the wrapper AMD runtime into the consumer output folder
+- declares, in each copied runtime file, every `N/*` module it loads with a synchronous `require`, so the runtime
+  works in a script that never imports those modules itself
+
+The wrapper is for server scripts only. Its runtime loads server-only modules such as `N/cache`, so a client script
+that pulls it in fails to load: build client scripts without the wrapper.
 - instruments emitted AMD module functions so they run through the wrapper function-context helper
 - rewrites emitted AMD `define(...)` dependencies that target supported `N/*` modules
 - prepends wrapper bootstrap AMD dependencies when bootstrap is enabled
